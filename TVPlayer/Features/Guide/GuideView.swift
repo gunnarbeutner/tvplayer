@@ -198,9 +198,12 @@ struct GuideView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else { return }
+            // Move to the current time immediately: the reload may wait a long
+            // time for the network after the device wakes.
+            recenterOnCurrentTime()
             Task {
                 await model.load(configuration: settings.configuration)
-                recenterRequest = UUID()
+                recenterOnCurrentTime()
             }
         }
         .onAppear {
@@ -443,6 +446,23 @@ struct GuideView: View {
     private func resolveInitialFocusWithoutGuideIfNeeded() {
         guard !model.isColdLoading, !model.hasUsableGuide else { return }
         onInitialFocusResolved()
+    }
+
+    private func recenterOnCurrentTime() {
+        model.tick()
+        let currentDate = model.now
+        if let focusedProgramID,
+           model.program(withID: focusedProgramID).map({ $0.end <= currentDate }) ?? true {
+            // A programme focused before a long absence would otherwise pull
+            // the grid back to its old position.
+            self.focusedProgramID = GuideFocusSelection.foregroundProgramID(
+                focusedProgramID: focusedProgramID,
+                in: displayedChannels,
+                at: currentDate
+            ) ?? preferredFocusProgramID
+            if isSelected { focusRestoreRequest = UUID() }
+        }
+        recenterRequest = UUID()
     }
 
     private func restoreVisibleFocusOrSelectInitial() {

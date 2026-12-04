@@ -226,6 +226,48 @@ final class GuideGridLayoutTests: XCTestCase {
         )
     }
 
+    func testForegroundFocusMovesFromAnEndedProgrammeToTheCurrentOneOnTheSameChannel() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func programme(_ id: String, _ channelID: String, _ start: TimeInterval, _ end: TimeInterval) -> GuideProgram {
+            GuideProgram(
+                id: id, channelID: channelID, title: id, subtitle: nil, overview: "",
+                start: now.addingTimeInterval(start), end: now.addingTimeInterval(end)
+            )
+        }
+        func channel(_ id: String, _ programs: [GuideProgram]) -> GuideChannel {
+            GuideChannel(
+                id: id, number: 1, name: id, monogram: "CH", tint: .blue,
+                iconURL: nil, programs: programs
+            )
+        }
+        let channels = [
+            channel("one", [programme("one-now", "one", -300, 1_500)]),
+            channel("two", [
+                programme("two-days-ago", "two", -3 * 86_400, -3 * 86_400 + 1_800),
+                programme("two-now", "two", -600, 1_200),
+                programme("two-later", "two", 1_200, 3_000),
+            ]),
+        ]
+
+        XCTAssertEqual(
+            GuideFocusSelection.foregroundProgramID(
+                focusedProgramID: "two-days-ago", in: channels, at: now
+            ),
+            "two-now"
+        )
+        XCTAssertEqual(
+            GuideFocusSelection.foregroundProgramID(
+                focusedProgramID: "two-later", in: channels, at: now
+            ),
+            "two-later"
+        )
+        XCTAssertNil(
+            GuideFocusSelection.foregroundProgramID(
+                focusedProgramID: "unknown", in: channels, at: now
+            )
+        )
+    }
+
     func testInitialFocusDoesNotScrollBeforeTheGridHasStableBounds() throws {
         let firstRowFrame = CGRect(
             x: GuideGridMetrics.channelWidth + 100,

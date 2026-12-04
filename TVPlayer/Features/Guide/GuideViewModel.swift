@@ -336,6 +336,24 @@ enum GuideFocusSelection {
         // remains, and otherwise allow normal focus resolution to take over.
         return programs.first { !$0.id.hasPrefix("earlier-") }
     }
+
+    /// The programme to focus after returning to the foreground. A focused
+    /// programme that has since ended moves to its channel's current
+    /// programme; nil means the focused programme is no longer in the guide.
+    static func foregroundProgramID(
+        focusedProgramID: GuideProgram.ID?,
+        in channels: [GuideChannel],
+        at date: Date
+    ) -> GuideProgram.ID? {
+        guard let focusedProgramID,
+              let channel = channels.first(where: { channel in
+                  channel.programs.contains { $0.id == focusedProgramID }
+              }),
+              let focused = channel.programs.first(where: { $0.id == focusedProgramID })
+        else { return nil }
+        guard focused.end <= date else { return focusedProgramID }
+        return initialProgram(in: channel.programs, at: date)?.id
+    }
 }
 
 enum PlaybackFocusSelection {

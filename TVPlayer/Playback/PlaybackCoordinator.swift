@@ -241,6 +241,7 @@ final class PlaybackCoordinator: ObservableObject {
     private struct BackgroundSuspension {
         let presentationID: UUID
         let wasPlaying: Bool
+        let suspendedAt: Date
     }
 
     private var backgroundSuspension: BackgroundSuspension?
@@ -685,7 +686,8 @@ final class PlaybackCoordinator: ObservableObject {
         }
         backgroundSuspension = BackgroundSuspension(
             presentationID: presentation.id,
-            wasPlaying: wasPlaying
+            wasPlaying: wasPlaying,
+            suspendedAt: Date()
         )
         commercialAnalysisStartTask?.cancel()
         commercialAnalyzer.stop(resetMarkers: false)
@@ -704,6 +706,22 @@ final class PlaybackCoordinator: ObservableObject {
         guard let suspension = backgroundSuspension else { return }
         backgroundSuspension = nil
         guard let presentation, presentation.id == suspension.presentationID else { return }
+
+        guard BackgroundResumePolicy.shouldResume(
+            suspendedAt: suspension.suspendedAt,
+            resumedAt: Date()
+        ) else {
+            // After a long absence the viewer has almost certainly moved on.
+            // Keep a recording paused at its position; close live television,
+            // whose pipeline was already stopped on suspension.
+            if !presentation.isRecording {
+                self.presentation = nil
+                isUserInitiatedPlayback = false
+                errorMessage = nil
+                schedulePlayerDismissal()
+            }
+            return
+        }
 
         synchronizeCommercialAnalysis(forceRestart: true)
 
@@ -1163,4 +1181,16 @@ final class PlaybackCoordinator: ObservableObject {
         )
     }
 
+}
+
+/// Decides whether playback interrupted by backgrounding should restart when
+/// the app returns to the foreground.
+enum BackgroundResumePolicy {
+    static let maximumBackgroundDuration: TimeInterval = 15 * 60
+
+    static func shouldResume(suspendedAt: Date, resumedAt: Date) -> Bool {
+        let elapsed = resumedAt.timeIntervalSince(suspendedAt)
+        // A clock that moved backwards gives no trustworthy duration.
+        return elapsed >= 0 && elapsed <= maximumBackgroundDuration
+    }
 }
