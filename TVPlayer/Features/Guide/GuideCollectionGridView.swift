@@ -666,7 +666,7 @@ private struct GuideCollectionRepresentable: UIViewRepresentable {
     }
 }
 
-private enum GuideCollectionElementKind {
+enum GuideCollectionElementKind {
     static let rowBackground = "GuideRowBackground"
     static let channelColumnBackground = "GuideChannelColumnBackground"
     static let channelHeader = "GuideChannelHeader"
@@ -675,7 +675,7 @@ private enum GuideCollectionElementKind {
     static let nowIndicator = "GuideNowIndicator"
 }
 
-private final class GuideTimelineLayoutAttributes: UICollectionViewLayoutAttributes {
+final class GuideTimelineLayoutAttributes: UICollectionViewLayoutAttributes {
     nonisolated(unsafe) var horizontalOffset: CGFloat = 0
 
     override func copy(with zone: NSZone? = nil) -> Any {
@@ -2440,7 +2440,7 @@ private final class GuideRowBackgroundReusableView: UICollectionReusableView {
 }
 
 @MainActor
-private final class GuideTimelineHeaderReusableView: UICollectionReusableView {
+final class GuideTimelineHeaderReusableView: UICollectionReusableView {
     private let content = UIView()
     private var revision: Int?
 
@@ -2462,12 +2462,16 @@ private final class GuideTimelineHeaderReusableView: UICollectionReusableView {
         guard revision != snapshot.revision else { return }
         revision = snapshot.revision
         content.subviews.forEach { $0.removeFromSuperview() }
-        content.frame = CGRect(
-            x: 0,
-            y: 0,
+        // `content` already carries the horizontal scroll transform when a
+        // reload reconfigures this view. Assigning `frame` under a transform
+        // would bake the current scroll offset into its position, so set the
+        // untransformed geometry directly.
+        let size = CGSize(
             width: snapshot.timeline.width,
             height: GuideGridMetrics.headerHeight
         )
+        content.bounds = CGRect(origin: .zero, size: size)
+        content.center = CGPoint(x: size.width / 2, y: size.height / 2)
         for mark in snapshot.marks {
             let label = UILabel(frame: CGRect(
                 x: mark.x + GuideGridMetrics.timelineMarkLeadingInset,

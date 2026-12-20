@@ -1050,6 +1050,53 @@ final class GuideGridLayoutTests: XCTestCase {
         )
     }
 
+#if canImport(UIKit)
+    /// A guide reload reconfigures the timeline header while the grid is
+    /// scrolled. Its labels must still line up with the timeline afterwards.
+    @MainActor
+    func testTimelineHeaderStaysAlignedWhenReconfiguredWhileScrolled() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let staleTimeline = timeline(around: now)
+        let refreshedTimeline = timeline(around: now.addingTimeInterval(10_800))
+        let header = GuideTimelineHeaderReusableView(
+            frame: CGRect(x: 0, y: 0, width: 1_640, height: GuideGridMetrics.headerHeight)
+        )
+
+        func scroll(to offset: CGFloat) {
+            let attributes = GuideTimelineLayoutAttributes(
+                forSupplementaryViewOfKind: GuideCollectionElementKind.timelineHeader,
+                with: IndexPath(item: 0, section: 0)
+            )
+            attributes.frame = header.frame
+            attributes.horizontalOffset = offset
+            header.apply(attributes)
+        }
+
+        header.configure(snapshot: GuideGridSnapshot(
+            channels: [], timeline: staleTimeline, revision: 1
+        ))
+        scroll(to: 1_072)
+        let refreshed = GuideGridSnapshot(
+            channels: [], timeline: refreshedTimeline, revision: 2
+        )
+        header.configure(snapshot: refreshed)
+        scroll(to: 2_250)
+
+        for mark in refreshed.marks.prefix(12) {
+            let label = try XCTUnwrap(
+                header.allSubviews.compactMap { $0 as? UILabel }
+                    .first { $0.text == mark.title }
+            )
+            XCTAssertEqual(
+                label.convert(label.bounds, to: header).minX,
+                mark.x + GuideGridMetrics.timelineMarkLeadingInset - 2_250,
+                accuracy: 0.5,
+                "Header label \(mark.title) is misaligned with the timeline"
+            )
+        }
+    }
+#endif
+
     private func channel(id: String, programs: [GuideProgram]) -> GuideChannel {
         GuideChannel(
             id: id,
@@ -1118,3 +1165,11 @@ private func cgImage(for image: PlatformImage) -> CGImage? {
     return image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
 #endif
 }
+
+#if canImport(UIKit)
+private extension UIView {
+    var allSubviews: [UIView] {
+        subviews + subviews.flatMap(\.allSubviews)
+    }
+}
+#endif
