@@ -524,6 +524,18 @@ final class TVHeadendClient: TVProvider, @unchecked Sendable {
     }
 
     private func loadData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let result = try await loadDataOnce(for: request)
+        // Tvheadend can reject one of several requests that answer its digest
+        // challenge at the same moment, for example when foregrounding starts
+        // concurrent loads on a fresh connection. Retry once so that a single
+        // rejection is not reported as a wrong password.
+        guard configuration.usesAuthentication,
+              (result.1 as? HTTPURLResponse)?.statusCode == 401
+        else { return result }
+        return try await loadDataOnce(for: request)
+    }
+
+    private func loadDataOnce(for request: URLRequest) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(for: request)
         } catch {

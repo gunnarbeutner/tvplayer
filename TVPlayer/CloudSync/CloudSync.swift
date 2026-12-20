@@ -126,15 +126,24 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
     private var changeHandler: (@Sendable ([CloudSyncEnvelope]) async -> Void)?
     private var statusHandler: (@Sendable (CloudSyncAvailability) async -> Void)?
 
+    /// tvOS apps may only write to Caches and tmp: creating Application
+    /// Support fails with a permission error on a physical Apple TV. Losing the
+    /// cached mirror there only costs a full CloudKit refetch.
+    private static var defaultDirectoryURL: URL {
+#if os(tvOS)
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+#else
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+#endif
+        return base.first!.appending(path: "TVPlayer/CloudSync", directoryHint: .isDirectory)
+    }
+
     init(
         container: CKContainer = CKContainer(identifier: "iCloud.de.beutner.TVPlayer"),
         directoryURL: URL? = nil
     ) {
         self.container = container
-        let directory = directoryURL
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-                .first!
-                .appending(path: "TVPlayer/CloudSync", directoryHint: .isDirectory)
+        let directory = directoryURL ?? Self.defaultDirectoryURL
         mirrorURL = directory.appending(path: "mirror-v1.json")
         stateURL = directory.appending(path: "engine-state-v1.json")
         if let data = try? Data(contentsOf: mirrorURL),

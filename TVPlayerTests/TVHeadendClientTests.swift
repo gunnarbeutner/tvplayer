@@ -83,6 +83,48 @@ final class TVHeadendClientTests: XCTestCase {
         XCTAssertTrue(metadata.displayFacts.contains("Broadcast episode Special 14"))
     }
 
+    /// Tvheadend can reject one of several requests that answer its digest
+    /// challenge concurrently. A single rejection must not surface as a wrong
+    /// password while the credentials are valid.
+    func testRetriesOnceAfterTransientAuthenticationRejection() async throws {
+        PlaybackURLProtocol.rejectAuthentication(for: "/api/serverinfo", count: 1)
+        let client = authenticatedStubClient()
+
+        let info = try await client.serverInfo()
+
+        XCTAssertEqual(info.name, "TVHeadend")
+        XCTAssertEqual(PlaybackURLProtocol.requestCount(for: "/api/serverinfo"), 2)
+    }
+
+    func testPersistentAuthenticationRejectionIsReportedAfterOneRetry() async throws {
+        PlaybackURLProtocol.rejectAuthentication(for: "/api/serverinfo", count: 10)
+        let client = authenticatedStubClient()
+
+        do {
+            _ = try await client.serverInfo()
+            XCTFail("Expected the rejected credentials to be reported")
+        } catch TVProviderError.httpStatus(let status) {
+            XCTAssertEqual(status, 401)
+        }
+        XCTAssertEqual(PlaybackURLProtocol.requestCount(for: "/api/serverinfo"), 2)
+    }
+
+    private func authenticatedStubClient() -> TVHeadendClient {
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [PlaybackURLProtocol.self]
+        return TVHeadendClient(
+            configuration: TVHeadendConfiguration(
+                baseURL: URL(string: "http://tvheadend.test:9981")!,
+                username: "viewer",
+                password: "secret",
+                streamProfile: "pass",
+                guideCacheURL: nil,
+                xmltvURL: nil
+            ),
+            sessionConfiguration: sessionConfiguration
+        )
+    }
+
     func testLivePlaybackRequestsCacheServerCapabilities() async throws {
         let sessionConfiguration = URLSessionConfiguration.ephemeral
         sessionConfiguration.protocolClasses = [PlaybackURLProtocol.self]
@@ -757,6 +799,7 @@ private final class PrewarmHTSPConnection: HTSPConnectionTransport, @unchecked S
 private final class PlaybackURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var requestCounts: [String: Int] = [:]
+    nonisolated(unsafe) private static var unauthorizedResponsesRemaining: [String: Int] = [:]
 
     override class func canInit(with request: URLRequest) -> Bool { true }
 
@@ -768,6 +811,18 @@ private final class PlaybackURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         Self.recordRequest(for: url.path)
+
+        if Self.consumeUnauthorizedResponse(for: url.path) {
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 401,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
 
         let data: Data
         switch url.path {
@@ -811,7 +866,25 @@ private final class PlaybackURLProtocol: URLProtocol, @unchecked Sendable {
     static func reset() {
         lock.lock()
         requestCounts = [:]
+        unauthorizedResponsesRemaining = [:]
         lock.unlock()
+    }
+
+    /// Answers the next `count` requests for `path` with HTTP 401.
+    static func rejectAuthentication(for path: String, count: Int) {
+        lock.lock()
+        unauthorizedResponsesRemaining[path] = count
+        lock.unlock()
+    }
+
+    private static func consumeUnauthorizedResponse(for path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let remaining = unauthorizedResponsesRemaining[path], remaining > 0 else {
+            return false
+        }
+        unauthorizedResponsesRemaining[path] = remaining - 1
+        return true
     }
 
     static func requestCount(for path: String) -> Int {
