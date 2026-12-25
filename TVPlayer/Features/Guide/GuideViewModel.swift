@@ -79,10 +79,10 @@ final class GuideViewModel: ObservableObject {
             return
         }
 
-        let restoredChannels = cachedSnapshot.restoredChannels(for: timeline)
+        let restoredChannels = cachedSnapshot.restoredChannels(for: timeline, now: now)
         let hasCurrentOrFutureProgramme = restoredChannels.lazy
             .flatMap(\.programs)
-            .contains { $0.end > now }
+            .contains { $0.end > now && !$0.isUnavailablePlaceholder }
         guard hasCurrentOrFutureProgramme else { return }
 
         channels = restoredChannels
@@ -195,10 +195,10 @@ final class GuideViewModel: ObservableObject {
             guard !Task.isCancelled,
                   isCurrentLoad(generation, snapshotIdentifier: snapshotIdentifier)
             else { return }
-            let restoredChannels = cached.restoredChannels(for: refreshedTimeline)
+            let restoredChannels = cached.restoredChannels(for: refreshedTimeline, now: date)
             let hasCurrentOrFutureProgramme = restoredChannels.lazy
                 .flatMap(\.programs)
-                .contains { $0.end > date }
+                .contains { $0.end > date && !$0.isUnavailablePlaceholder }
             if hasCurrentOrFutureProgramme {
                 timeline = refreshedTimeline
                 channels = restoredChannels

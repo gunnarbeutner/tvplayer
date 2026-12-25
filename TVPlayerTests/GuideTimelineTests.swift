@@ -446,7 +446,11 @@ final class GuideTimelineTests: XCTestCase {
         )
 
         XCTAssertEqual(restored.first?.name, channel.name)
-        XCTAssertEqual(restored.first?.programs.map(\.id), ["current"])
+        // The stale filler is gone; a fresh one covers this window's gap.
+        XCTAssertEqual(
+            restored.first?.programs.map(\.id),
+            ["earlier-channel-1-6400", "current"]
+        )
         XCTAssertEqual(loaded.startupChannelPreferencesIdentifier, "profile:stable-id")
         let mismatchedSnapshot = await store.load(serverIdentifier: "another-server")
         XCTAssertNil(mismatchedSnapshot)
@@ -522,8 +526,96 @@ final class GuideTimelineTests: XCTestCase {
         )
 
         XCTAssertTrue(model.hasUsableGuide)
-        XCTAssertEqual(model.channels.first?.programs.first?.id, "current")
+        XCTAssertEqual(model.channels.first?.programs.last?.id, "current")
         XCTAssertEqual(model.loadState, .loaded(serverName: "Cached TVHeadend", channelCount: 1))
+    }
+
+    @MainActor
+    func testRestoredGuideShowsThePlaceholderForAChannelWithoutProgrammes() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tvplayer-guide-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date(timeIntervalSince1970: 10_000)
+        let timeline = GuideTimeline(
+            start: now.addingTimeInterval(-3_600),
+            end: now.addingTimeInterval(3_600)
+        )
+        let fetched = [
+            GuideChannel(
+                id: "with-guide",
+                number: 1,
+                name: "With guide",
+                monogram: "WG",
+                tint: .orange,
+                iconURL: nil,
+                programs: [GuideProgram(
+                    id: "current",
+                    channelID: "with-guide",
+                    title: "Current programme",
+                    subtitle: nil,
+                    overview: "",
+                    start: now.addingTimeInterval(-300),
+                    end: now.addingTimeInterval(1_500)
+                )]
+            ),
+            GuideChannel(
+                id: "without-guide",
+                number: 2,
+                name: "Without guide",
+                monogram: "WO",
+                tint: .orange,
+                iconURL: nil,
+                programs: TVHeadendClient.programsFillingPastGap(
+                    [],
+                    channelID: "without-guide",
+                    timeline: timeline,
+                    now: now
+                )
+            ),
+        ]
+        let store = GuideSnapshotStore(fileURL: directory.appendingPathComponent("snapshot.json"))
+        await store.save(PersistedGuideSnapshot(
+            serverIdentifier: "server|viewer||",
+            serverName: "Test TVHeadend",
+            savedAt: now,
+            channels: fetched
+        ))
+        let loadedSnapshot = await store.load(serverIdentifier: "server|viewer||")
+        let loaded = try XCTUnwrap(loadedSnapshot)
+
+        // A later launch looks at a later window than the one that was saved.
+        let later = now.addingTimeInterval(600)
+        let model = GuideViewModel(now: later, cachedSnapshot: loaded)
+        let restored = try XCTUnwrap(model.channels.first { $0.id == "without-guide" })
+
+        let placeholder = try XCTUnwrap(restored.programs.first)
+        XCTAssertEqual(restored.programs.count, 1)
+        XCTAssertTrue(placeholder.isUnavailablePlaceholder)
+        XCTAssertEqual(placeholder.start, model.timeline.start)
+        XCTAssertEqual(placeholder.end, model.timeline.end)
+    }
+
+    @MainActor
+    func testACachedGuideWithoutAnyCurrentProgrammeIsNotShown() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let snapshot = PersistedGuideSnapshot(
+            serverIdentifier: "server|viewer||",
+            serverName: "Test TVHeadend",
+            savedAt: now.addingTimeInterval(-86_400),
+            channels: [GuideChannel(
+                id: "channel-1",
+                number: 1,
+                name: "Channel",
+                monogram: "C",
+                tint: .orange,
+                iconURL: nil,
+                programs: []
+            )]
+        )
+
+        let model = GuideViewModel(now: now, cachedSnapshot: snapshot)
+
+        XCTAssertFalse(model.hasUsableGuide)
     }
 
     @MainActor
@@ -567,7 +659,7 @@ final class GuideTimelineTests: XCTestCase {
         await model.load(configuration: incompleteConfiguration, at: now)
 
         XCTAssertTrue(model.hasUsableGuide)
-        XCTAssertEqual(model.channels.first?.programs.first?.id, "current")
+        XCTAssertEqual(model.channels.first?.programs.last?.id, "current")
         XCTAssertEqual(model.loadState, .loaded(serverName: "Cached TVHeadend", channelCount: 1))
     }
 
@@ -615,7 +707,7 @@ final class GuideTimelineTests: XCTestCase {
         await model.load(configuration: configuration, at: now, force: true)
 
         XCTAssertTrue(model.hasUsableGuide)
-        XCTAssertEqual(model.channels.first?.programs.first?.overview, "The cached programme description.")
+        XCTAssertEqual(model.channels.first?.programs.last?.overview, "The cached programme description.")
         XCTAssertEqual(model.loadState, .loaded(serverName: "Cached TVHeadend", channelCount: 1))
     }
 

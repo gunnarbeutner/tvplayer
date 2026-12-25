@@ -65,7 +65,7 @@ struct PersistedGuideSnapshot: Codable, Sendable {
     }
 
     @MainActor
-    func restoredChannels(for timeline: GuideTimeline) -> [GuideChannel] {
+    func restoredChannels(for timeline: GuideTimeline, now: Date = Date()) -> [GuideChannel] {
         channels.map { channel in
             GuideChannel(
                 id: channel.id,
@@ -74,9 +74,16 @@ struct PersistedGuideSnapshot: Codable, Sendable {
                 monogram: channel.monogram,
                 tint: GuideChannelAppearance.tint(for: channel.id),
                 iconURL: channel.iconURL,
-                programs: channel.programs.filter {
-                    $0.end > timeline.start && $0.start < timeline.end
-                }
+                // Saving drops the generated placeholders, so they are made
+                // again for this window, as a fetched guide has them.
+                programs: TVHeadendClient.programsFillingPastGap(
+                    channel.programs.filter {
+                        $0.end > timeline.start && $0.start < timeline.end
+                    },
+                    channelID: channel.id,
+                    timeline: timeline,
+                    now: now
+                )
             )
         }
     }
