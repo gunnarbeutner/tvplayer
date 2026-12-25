@@ -66,6 +66,7 @@ private struct GuideFocusProbeSnapshot: Codable, CustomStringConvertible {
     let markerOverlapCount: Int
     let programMarkerDuringChannelRestorationCount: Int
     let focusOutsideViewportCount: Int
+    let timelineScrollCount: Int
 
     var description: String {
         "program=\(String(describing: focusedProgramID)) "
@@ -1238,6 +1239,36 @@ final class GuideFocusAutomationUITests: XCTestCase {
             settled.focusOutsideViewportCount,
             0,
             "The focused programme left the visible guide while the view caught up."
+        )
+    }
+
+    func testMovingOntoAScreenSpanningProgrammeLeavesTheTimelineInPlace() throws {
+        let initial = try waitForProbe(timeout: 12) {
+            $0.focusedProgramChannelID == "guide-test-channel-01"
+                && $0.programMarkerIDs == [$0.focusedProgramID!]
+                && $0.focusableChannelIDs.count >= 60
+        }
+        let channelIDs = initial.focusableChannelIDs
+        // Channel 38 has no programme information, and channels 43 and 44
+        // are showing a programme six hours long.
+        let last = try XCTUnwrap(channelIDs.firstIndex(of: "guide-test-channel-45"))
+        Thread.sleep(forTimeInterval: 1)
+        let baseline = try currentProbe().timelineScrollCount
+
+        for channelID in channelIDs[1...last] {
+            XCUIRemote.shared.press(.down)
+            _ = try waitForProgramOnChannel(channelID, timeout: 2)
+        }
+        for channelID in channelIDs[(last - 3)..<last].reversed() {
+            XCUIRemote.shared.press(.up)
+            _ = try waitForProgramOnChannel(channelID, timeout: 2)
+        }
+        Thread.sleep(forTimeInterval: 1)
+
+        XCTAssertEqual(
+            try currentProbe().timelineScrollCount,
+            baseline,
+            "Moving between rows scrolled the timeline sideways."
         )
     }
 

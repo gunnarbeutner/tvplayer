@@ -18,6 +18,7 @@ private struct TVGuideAutomationSnapshot: Codable {
     let markerOverlapCount: Int
     let programMarkerDuringChannelRestorationCount: Int
     let focusOutsideViewportCount: Int
+    let timelineScrollCount: Int
 }
 
 @MainActor
@@ -40,13 +41,25 @@ final class TVGuideAutomationFocusRecorder: ObservableObject {
     private var restorationViolationActive = false
     private var focusOutsideViewportCount = 0
     private var focusOutsideViewportActive = false
+    private var timelineScrollCount = 0
+    private var timelineOffset: CGFloat?
+    private var timelineScrollActive = false
 
     private init() {}
 
     /// Called for every laid-out frame of the guide grid, so that a focused
     /// programme scrolled out of sight is noticed even if only briefly.
-    func updateViewport(focusedProgrammeIsOutside: Bool) {
+    func updateViewport(focusedProgrammeIsOutside: Bool, timelineOffset: CGFloat) {
         guard TVGuideAutomation.isEnabled else { return }
+        // Counts each movement of the timeline once, however many frames it
+        // takes, so that a brief scroll away and back is noticed.
+        let timelineMoved = self.timelineOffset.map { abs($0 - timelineOffset) > 0.5 } ?? false
+        self.timelineOffset = timelineOffset
+        if timelineMoved, !timelineScrollActive {
+            timelineScrollCount += 1
+            publish()
+        }
+        timelineScrollActive = timelineMoved
         if focusedProgrammeIsOutside, !focusOutsideViewportActive {
             focusOutsideViewportCount += 1
             publish()
@@ -155,7 +168,8 @@ final class TVGuideAutomationFocusRecorder: ObservableObject {
             markerOverlapCount: markerOverlapCount,
             programMarkerDuringChannelRestorationCount:
                 programMarkerDuringChannelRestorationCount,
-            focusOutsideViewportCount: focusOutsideViewportCount
+            focusOutsideViewportCount: focusOutsideViewportCount,
+            timelineScrollCount: timelineScrollCount
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

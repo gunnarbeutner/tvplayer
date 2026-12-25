@@ -1136,7 +1136,8 @@ private final class GuideCollectionView: UICollectionView,
             focusedProgrammeIsOutside = cell.frame.minY < top || cell.frame.maxY > bottom
         }
         TVGuideAutomationFocusRecorder.shared.updateViewport(
-            focusedProgrammeIsOutside: focusedProgrammeIsOutside
+            focusedProgrammeIsOutside: focusedProgrammeIsOutside,
+            timelineOffset: contentOffset.x
         )
     }
 #endif
@@ -2170,6 +2171,33 @@ private final class GuideCollectionView: UICollectionView,
             preconditionFailure("Unknown guide supplementary kind: \(kind)")
         }
     }
+
+#if os(tvOS)
+    /// tvOS asks here before it scrolls to a newly focused view.
+    ///
+    /// A cell that spans the screen can never be shown with the margin tvOS
+    /// wants, and its frame follows the scroll position, so tvOS kept pushing
+    /// the timeline sideways until the guide's own correction pulled it back.
+    /// The guide knows where the timeline belongs for the focused programme.
+    func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        guard let programID = currentlyFocusedProgramID,
+              let snapshot = guideSnapshot,
+              let indexPath = snapshot.indexPath(for: programID),
+              let item = snapshot.item(at: indexPath),
+              let target = GuideFocusScrollPosition.targetOffset(
+                itemFrame: presentationFrame(for: item),
+                currentOffset: contentOffset,
+                viewportSize: bounds.size,
+                contentSize: contentSize
+              )
+        else { return }
+        targetContentOffset.pointee.x = target.x
+    }
+#endif
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard let snapshot = guideSnapshot else { return }
