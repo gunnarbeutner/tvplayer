@@ -17,6 +17,7 @@ private struct TVGuideAutomationSnapshot: Codable {
     let channelRestorationPending: Bool
     let markerOverlapCount: Int
     let programMarkerDuringChannelRestorationCount: Int
+    let focusOutsideViewportCount: Int
 }
 
 @MainActor
@@ -37,8 +38,21 @@ final class TVGuideAutomationFocusRecorder: ObservableObject {
     private var programMarkerDuringChannelRestorationCount = 0
     private var overlapViolationActive = false
     private var restorationViolationActive = false
+    private var focusOutsideViewportCount = 0
+    private var focusOutsideViewportActive = false
 
     private init() {}
+
+    /// Called for every laid-out frame of the guide grid, so that a focused
+    /// programme scrolled out of sight is noticed even if only briefly.
+    func updateViewport(focusedProgrammeIsOutside: Bool) {
+        guard TVGuideAutomation.isEnabled else { return }
+        if focusedProgrammeIsOutside, !focusOutsideViewportActive {
+            focusOutsideViewportCount += 1
+            publish()
+        }
+        focusOutsideViewportActive = focusedProgrammeIsOutside
+    }
 
     func updateGuide(
         channelIDs: [String],
@@ -140,7 +154,8 @@ final class TVGuideAutomationFocusRecorder: ObservableObject {
             channelRestorationPending: channelRestorationPending,
             markerOverlapCount: markerOverlapCount,
             programMarkerDuringChannelRestorationCount:
-                programMarkerDuringChannelRestorationCount
+                programMarkerDuringChannelRestorationCount,
+            focusOutsideViewportCount: focusOutsideViewportCount
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

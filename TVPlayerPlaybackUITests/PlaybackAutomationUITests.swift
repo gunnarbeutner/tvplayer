@@ -65,6 +65,7 @@ private struct GuideFocusProbeSnapshot: Codable, CustomStringConvertible {
     let channelRestorationPending: Bool
     let markerOverlapCount: Int
     let programMarkerDuringChannelRestorationCount: Int
+    let focusOutsideViewportCount: Int
 
     var description: String {
         "program=\(String(describing: focusedProgramID)) "
@@ -1220,6 +1221,24 @@ final class GuideFocusAutomationUITests: XCTestCase {
         )
 
         try assertNoMarkerViolations()
+    }
+
+    func testHeldVerticalMovementKeepsTheFocusedProgrammeOnScreen() throws {
+        _ = try waitForProgram("guide-test-current-01")
+
+        XCUIRemote.shared.press(.down, forDuration: 3)
+        XCUIRemote.shared.press(.up, forDuration: 2)
+        let settled = try waitForProbe(timeout: 5) {
+            $0.focusedProgramID != nil
+                && $0.focusedChannelID == nil
+                && $0.programMarkerIDs == [$0.focusedProgramID!]
+        }
+
+        XCTAssertEqual(
+            settled.focusOutsideViewportCount,
+            0,
+            "The focused programme left the visible guide while the view caught up."
+        )
     }
 
     func testRealGuideDataEveryShortVerticalPressMovesExactlyOneProgram() throws {

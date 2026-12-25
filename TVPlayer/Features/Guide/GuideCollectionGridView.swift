@@ -152,6 +152,55 @@ enum GuideFocusScrollPosition {
 }
 
 enum GuideProgramPresentation {
+    /// The frame a programme's cell is laid out with.
+    ///
+    /// tvOS takes noticeably longer to move focus onto a view that is several
+    /// screens wide. A programme longer than the screen is therefore laid out
+    /// as the part in view. Its leading cut lies under the pinned channel
+    /// column and its trailing cut just beyond the screen, so the card still
+    /// appears to continue in both directions. Scrolling and focus targets
+    /// keep using the programme's real extent from `frame`.
+    static func cellFrame(
+        itemFrame: CGRect,
+        isUnavailablePlaceholder: Bool,
+        contentOffset: CGPoint,
+        viewportSize: CGSize
+    ) -> CGRect {
+        let frame = frame(
+            itemFrame: itemFrame,
+            isUnavailablePlaceholder: isUnavailablePlaceholder,
+            contentOffset: contentOffset,
+            viewportSize: viewportSize
+        )
+        guard !isUnavailablePlaceholder,
+              GuideFocusScrollPosition.hasStableViewport(viewportSize),
+              frame.width > viewportSize.width
+        else { return frame }
+
+        let trailingOverscan: CGFloat = 40
+        var leadingEdge = max(frame.minX, contentOffset.x)
+        var trailingEdge = min(
+            frame.maxX,
+            contentOffset.x + viewportSize.width + trailingOverscan
+        )
+        if trailingEdge <= leadingEdge {
+            // Entirely off screen: keep the end that will scroll in first.
+            if frame.maxX <= contentOffset.x {
+                trailingEdge = frame.maxX
+                leadingEdge = trailingEdge - viewportSize.width
+            } else {
+                leadingEdge = frame.minX
+                trailingEdge = leadingEdge + viewportSize.width
+            }
+        }
+        return CGRect(
+            x: leadingEdge,
+            y: frame.minY,
+            width: trailingEdge - leadingEdge,
+            height: frame.height
+        )
+    }
+
     static func frame(
         itemFrame: CGRect,
         isUnavailablePlaceholder: Bool,
@@ -822,7 +871,7 @@ private final class GuideCollectionLayout: UICollectionViewLayout {
         for item: GuideGridSnapshot.Item,
         collectionView: UICollectionView
     ) -> CGRect {
-        GuideProgramPresentation.frame(
+        GuideProgramPresentation.cellFrame(
             itemFrame: item.frame,
             isUnavailablePlaceholder: item.program.isUnavailablePlaceholder,
             contentOffset: collectionView.contentOffset,
@@ -1060,6 +1109,9 @@ private final class GuideCollectionView: UICollectionView,
 
     override func layoutSubviews() {
         super.layoutSubviews()
+#if DEBUG && os(tvOS)
+        reportViewportToAutomation()
+#endif
         guard GuideFocusScrollPosition.hasStableViewport(bounds.size),
               let request = focusRequestAwaitingStableLayout
         else { return }
@@ -1071,6 +1123,23 @@ private final class GuideCollectionView: UICollectionView,
             directly: request.directly
         )
     }
+
+#if DEBUG && os(tvOS)
+    private func reportViewportToAutomation() {
+        guard TVGuideAutomation.isEnabled else { return }
+        var focusedProgrammeIsOutside = false
+        if let cell = visibleCells.lazy
+            .compactMap({ $0 as? GuideProgrammeCollectionCell })
+            .first(where: \.isFocused) {
+            let top = contentOffset.y + GuideGridMetrics.headerHeight - 1
+            let bottom = contentOffset.y + bounds.height + 1
+            focusedProgrammeIsOutside = cell.frame.minY < top || cell.frame.maxY > bottom
+        }
+        TVGuideAutomationFocusRecorder.shared.updateViewport(
+            focusedProgrammeIsOutside: focusedProgrammeIsOutside
+        )
+    }
+#endif
 
     override var preferredFocusEnvironments: [UIFocusEnvironment] {
         if let pendingChannelProgramID,
@@ -1805,6 +1874,18 @@ private final class GuideCollectionView: UICollectionView,
               let item = snapshot.item(at: indexPath)
         else { return }
         let itemFrame = presentationFrame(for: item)
+        // Rows beyond the viewport are laid out and focusable. When tvOS
+        // moves focus by itself, as it does for a held button or a swipe, its
+        // scroll animation is slower than the focus and the focused row runs
+        // off screen. Bring the row into view in the same frame instead.
+        if let target = GuideFocusScrollPosition.targetOffset(
+            itemFrame: itemFrame,
+            currentOffset: contentOffset,
+            viewportSize: bounds.size,
+            contentSize: contentSize
+        ), target.y != contentOffset.y {
+            setContentOffset(CGPoint(x: contentOffset.x, y: target.y), animated: false)
+        }
         let pinnedTrailingEdge = contentOffset.x + GuideGridMetrics.channelWidth + 8
         if itemFrame.minX < pinnedTrailingEdge {
             let correctedX = max(0, itemFrame.minX - GuideGridMetrics.channelWidth - 8)
@@ -1894,7 +1975,12 @@ private final class GuideCollectionView: UICollectionView,
     }
 
     private func leadingOcclusion(for item: GuideGridSnapshot.Item) -> CGFloat {
-        let itemFrame = presentationFrame(for: item)
+        let itemFrame = GuideProgramPresentation.cellFrame(
+            itemFrame: item.frame,
+            isUnavailablePlaceholder: item.program.isUnavailablePlaceholder,
+            contentOffset: contentOffset,
+            viewportSize: bounds.size
+        )
         return min(
             itemFrame.width,
             max(0, contentOffset.x + GuideGridMetrics.channelWidth - itemFrame.minX)

@@ -604,6 +604,53 @@ final class GuideGridLayoutTests: XCTestCase {
         )
     }
 
+    /// tvOS takes noticeably longer to move focus onto a view that is several
+    /// screens wide, so a long programme is laid out as the part in view.
+    func testProgrammeLongerThanTheScreenIsLaidOutAsItsVisiblePart() {
+        let viewport = CGSize(width: 1_920, height: 1_000)
+        let eightHours = CGRect(
+            x: GuideGridMetrics.channelWidth,
+            y: 63,
+            width: 8 * GuideTimeline.pointsPerHour,
+            height: GuideGridMetrics.cardHeight
+        )
+
+        for offsetX: CGFloat in [0, 400, 1_100, eightHours.maxX - viewport.width] {
+            let frame = GuideProgramPresentation.cellFrame(
+                itemFrame: eightHours,
+                isUnavailablePlaceholder: false,
+                contentOffset: CGPoint(x: offsetX, y: 0),
+                viewportSize: viewport
+            )
+            let screen = CGRect(origin: CGPoint(x: offsetX, y: 0), size: viewport)
+
+            XCTAssertTrue(
+                frame.contains(eightHours.intersection(screen)),
+                "The part on screen at offset \(offsetX) must stay covered."
+            )
+            XCTAssertTrue(eightHours.contains(frame))
+            XCTAssertLessThan(frame.width, viewport.width * 1.1, "offset \(offsetX)")
+        }
+    }
+
+    func testProgrammeThatFitsTheScreenKeepsItsFrame() {
+        let twoHours = CGRect(
+            x: 900,
+            y: 63,
+            width: 2 * GuideTimeline.pointsPerHour,
+            height: GuideGridMetrics.cardHeight
+        )
+
+        let frame = GuideProgramPresentation.cellFrame(
+            itemFrame: twoHours,
+            isUnavailablePlaceholder: false,
+            contentOffset: CGPoint(x: 1_200, y: 0),
+            viewportSize: CGSize(width: 1_920, height: 1_000)
+        )
+
+        XCTAssertEqual(frame, twoHours)
+    }
+
     func testMovingDownSelectsCurrentProgrammeOnNextChannel() throws {
         let now = Date(timeIntervalSince1970: 10_000)
         let first = channel(
