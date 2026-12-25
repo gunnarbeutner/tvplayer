@@ -229,6 +229,7 @@ final class TVHeadendClientTests: XCTestCase {
         )
 
         _ = try await client.fetchGuide(for: GuideTimeline.surrounding(Date()))
+        await EPGHistoryStore.shared.waitForCloudPublish()
 
         let records = await engineStore.records(kind: .guideSlice)
         XCTAssertFalse(records.isEmpty)

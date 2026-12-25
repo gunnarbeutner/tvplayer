@@ -9,10 +9,28 @@ actor EPGHistoryStore {
         var eventsByServer: [String: [TVHeadendEPGEvent]] = [:]
     }
 
-    private let fileURL: URL?
-    private var payload: Payload
+    typealias GuidePublisher = @Sendable (
+        _ events: [TVHeadendEPGEvent],
+        _ serverIdentifier: String,
+        _ observedAt: Date
+    ) async -> Void
 
-    init(fileURL: URL? = nil) {
+    private let fileURL: URL?
+    private let publishGuide: GuidePublisher
+    private var payload: Payload
+    private var publishTask: Task<Void, Never>?
+
+    init(
+        fileURL: URL? = nil,
+        publishGuide: @escaping GuidePublisher = { events, serverIdentifier, observedAt in
+            await CloudSyncBridge.shared.publishGuide(
+                events: events,
+                serverIdentifier: serverIdentifier,
+                observedAt: observedAt
+            )
+        }
+    ) {
+        self.publishGuide = publishGuide
         let resolvedURL = fileURL ?? FileManager.default.urls(
             for: .cachesDirectory,
             in: .userDomainMask
@@ -55,26 +73,52 @@ actor EPGHistoryStore {
 
         payload.eventsByServer[serverIdentifier] = retained
         persist()
-        await CloudSyncBridge.shared.publishGuide(
-            events: retained,
-            serverIdentifier: serverIdentifier,
-            observedAt: now
-        )
+        // The guide must not wait for CloudKit bookkeeping: publishing runs
+        // behind the load, one guide after another so a newer one wins.
+        let previous = publishTask
+        let publishGuide = publishGuide
+        publishTask = Task {
+            await previous?.value
+            await publishGuide(retained, serverIdentifier, now)
+        }
         return retained
     }
 
+    /// Returns once every guide merged so far has been handed to CloudKit
+    /// sync. Callers that upload right after a fetch wait for this.
+    func waitForCloudPublish() async {
+        await publishTask?.value
+    }
+
     func mergeCloudSlice(_ slice: SyncedGuideSlice, now: Date = Date()) {
-        let existing = payload.eventsByServer[slice.serverIdentifier, default: []]
-        var byKey: [String: TVHeadendEPGEvent] = [:]
-        for event in existing + slice.events {
-            byKey[key(for: event)] = event
-        }
+        mergeCloudSlices([slice], now: now)
+    }
+
+    /// Merges a whole batch with a single write: CloudKit delivers hundreds
+    /// of slices at once, and the history file is several megabytes.
+    func mergeCloudSlices(_ slices: [SyncedGuideSlice], now: Date = Date()) {
         let oldest = Int64(now.addingTimeInterval(-86_400).timeIntervalSince1970)
         let newest = Int64(now.addingTimeInterval(172_800).timeIntervalSince1970)
-        payload.eventsByServer[slice.serverIdentifier] = byKey.values
-            .filter { $0.stop > oldest && $0.start < newest }
-            .sorted { $0.start < $1.start }
-        persist()
+        var changed = false
+        for (serverIdentifier, serverSlices) in Dictionary(grouping: slices, by: \.serverIdentifier) {
+            let existing = payload.eventsByServer[serverIdentifier, default: []]
+            var byKey: [String: TVHeadendEPGEvent] = [:]
+            for event in existing {
+                byKey[key(for: event)] = event
+            }
+            for slice in serverSlices.sorted(by: { $0.observedAt < $1.observedAt }) {
+                for event in slice.events {
+                    byKey[key(for: event)] = event
+                }
+            }
+            let merged = byKey.values
+                .filter { $0.stop > oldest && $0.start < newest }
+                .sorted { $0.start < $1.start }
+            guard merged != existing else { continue }
+            payload.eventsByServer[serverIdentifier] = merged
+            changed = true
+        }
+        if changed { persist() }
     }
 
     static func retainedCachedEvents(

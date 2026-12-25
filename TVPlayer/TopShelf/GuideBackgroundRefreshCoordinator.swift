@@ -100,6 +100,7 @@ private final class BackgroundGuideRefreshService {
                 },
                 sync: {
                     guard cloudEnabled, cloudReady else { return }
+                    await EPGHistoryStore.shared.waitForCloudPublish()
                     do {
                         try await engineStore.fetchAndSend()
                     } catch {

@@ -51,7 +51,7 @@ struct TVHeadendChannel: Decodable, Sendable {
     }
 }
 
-struct TVHeadendEPGEvent: Codable, Sendable {
+struct TVHeadendEPGEvent: Codable, Hashable, Sendable {
     let eventID: Int64?
     let channelUUID: String?
     let episodeURI: String?

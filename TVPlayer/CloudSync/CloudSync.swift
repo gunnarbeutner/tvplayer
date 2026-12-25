@@ -121,7 +121,8 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
     private let mirrorURL: URL
     private let stateURL: URL
     private let zoneID = CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
-    private var mirror: PersistedMirror
+    private var mirror = PersistedMirror()
+    private var isMirrorLoaded = false
     private var engine: CKSyncEngine?
     private var changeHandler: (@Sendable ([CloudSyncEnvelope]) async -> Void)?
     private var statusHandler: (@Sendable (CloudSyncAvailability) async -> Void)?
@@ -146,12 +147,18 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
         let directory = directoryURL ?? Self.defaultDirectoryURL
         mirrorURL = directory.appending(path: "mirror-v1.json")
         stateURL = directory.appending(path: "engine-state-v1.json")
+    }
+
+    /// The mirror holds the whole synced guide and is several megabytes. It
+    /// is read on first use instead of in `init`, which runs on the main
+    /// thread while the app launches.
+    private func loadMirrorIfNeeded() {
+        guard !isMirrorLoaded else { return }
+        isMirrorLoaded = true
         if let data = try? Data(contentsOf: mirrorURL),
            let decoded = try? JSONDecoder().decode(PersistedMirror.self, from: data),
            decoded.version == 1 {
             mirror = decoded
-        } else {
-            mirror = PersistedMirror()
         }
     }
 
@@ -203,6 +210,7 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
                 ])
             }
             await statusHandler?(.available)
+            loadMirrorIfNeeded()
             if !mirror.records.isEmpty {
                 await changeHandler?(Array(mirror.records.values))
             }
@@ -238,31 +246,60 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
     }
 
     func upsert(_ envelope: CloudSyncEnvelope) async {
-        let name = envelope.recordName
-        if let existing = mirror.records[name],
-           existing.kind == envelope.kind,
-           existing.key == envelope.key,
-           existing.payload == envelope.payload,
-           existing.deletedAt == envelope.deletedAt {
-            return
+        await upsert([envelope])
+    }
+
+    /// Stores a batch with a single write of the mirror. Writing it once per
+    /// record made publishing a guide take minutes on an Apple TV.
+    func upsert(_ envelopes: [CloudSyncEnvelope]) async {
+        loadMirrorIfNeeded()
+        var saved: [CKRecord.ID] = []
+        for envelope in envelopes {
+            let name = envelope.recordName
+            if let existing = mirror.records[name] {
+                if existing.kind == envelope.kind,
+                   existing.key == envelope.key,
+                   existing.payload == envelope.payload,
+                   existing.deletedAt == envelope.deletedAt {
+                    continue
+                }
+                if existing.modifiedAt > envelope.modifiedAt { continue }
+            }
+            mirror.records[name] = envelope
+            saved.append(CKRecord.ID(recordName: name, zoneID: zoneID))
         }
-        if let existing = mirror.records[name],
-           existing.modifiedAt > envelope.modifiedAt {
-            return
-        }
-        mirror.records[name] = envelope
+        guard !saved.isEmpty else { return }
         persistMirror()
-        guard let engine else { return }
-        let id = CKRecord.ID(recordName: name, zoneID: zoneID)
-        engine.state.add(pendingRecordZoneChanges: [.saveRecord(id)])
+        engine?.state.add(pendingRecordZoneChanges: saved.map { .saveRecord($0) })
+    }
+
+    /// Deletes matching records here and, once sync runs, in CloudKit.
+    func removeRecords(
+        kind: CloudSyncRecordKind,
+        where isObsolete: @Sendable (CloudSyncEnvelope) -> Bool
+    ) async {
+        loadMirrorIfNeeded()
+        let names = mirror.records
+            .filter { $0.value.kind == kind && isObsolete($0.value) }
+            .map(\.key)
+        guard !names.isEmpty else { return }
+        for name in names {
+            mirror.records[name] = nil
+        }
+        persistMirror()
+        engine?.state.add(pendingRecordZoneChanges: names.map {
+            .deleteRecord(CKRecord.ID(recordName: $0, zoneID: zoneID))
+        })
     }
 
     func records(kind: CloudSyncRecordKind) -> [CloudSyncEnvelope] {
-        mirror.records.values.filter { $0.kind == kind }
+        loadMirrorIfNeeded()
+        return mirror.records.values.filter { $0.kind == kind }
     }
 
     func deleteCloudData() async throws {
         guard let engine else { throw CloudSyncError.unavailable }
+        loadMirrorIfNeeded()
         engine.state.add(pendingDatabaseChanges: [.deleteZone(zoneID)])
         try await engine.sendChanges()
         mirror.records.removeAll()
@@ -272,6 +309,7 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
     }
 
     func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        loadMirrorIfNeeded()
         switch event {
         case let .stateUpdate(update):
             persistState(update.stateSerialization)
@@ -336,6 +374,7 @@ actor CloudSyncEngineStore: CKSyncEngineDelegate {
         _ context: CKSyncEngine.SendChangesContext,
         syncEngine: CKSyncEngine
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        loadMirrorIfNeeded()
         let pending = syncEngine.state.pendingRecordZoneChanges.filter {
             context.options.scope.contains($0)
         }
@@ -456,6 +495,7 @@ final class CloudSyncCoordinator: ObservableObject {
         self.playback = playback
         await engineStore.setHandlers(
             changes: { [weak self] records in
+                await Self.importGuideSlices(from: records)
                 await self?.apply(records)
             },
             status: { [weak self] status in
@@ -556,6 +596,19 @@ final class CloudSyncCoordinator: ObservableObject {
         }
     }
 
+    /// Guide slices arrive by the hundred and total several megabytes, so
+    /// they are decoded away from the main actor and merged as one batch.
+    @concurrent
+    private nonisolated static func importGuideSlices(
+        from records: [CloudSyncEnvelope]
+    ) async {
+        let slices = records
+            .filter { $0.kind == .guideSlice && $0.deletedAt == nil }
+            .compactMap { try? JSONDecoder().decode(SyncedGuideSlice.self, from: $0.payload) }
+        guard !slices.isEmpty else { return }
+        await EPGHistoryStore.shared.mergeCloudSlices(slices)
+    }
+
     private func apply(_ records: [CloudSyncEnvelope]) async {
         for record in records {
             if record.deletedAt != nil {
@@ -588,11 +641,8 @@ final class CloudSyncCoordinator: ObservableObject {
                 ) else { continue }
                 playback?.applyCloudPreferences(preferences)
             case .guideSlice:
-                guard let slice = try? JSONDecoder().decode(
-                    SyncedGuideSlice.self,
-                    from: record.payload
-                ) else { continue }
-                await EPGHistoryStore.shared.mergeCloudSlice(slice)
+                // Imported as a batch by `importGuideSlices`.
+                continue
             case .commercialProfile:
                 guard let profile = try? JSONDecoder().decode(
                     SyncedCommercialProfile.self,
@@ -639,6 +689,14 @@ struct SyncedGuideSlice: Codable, Sendable {
     let events: [TVHeadendEPGEvent]
 
     var key: String { "\(serverIdentifier)|\(channelID)|\(day)|\(partIndex)" }
+
+    /// Devices keep one day of guide history, so a slice for a day that
+    /// began more than three days ago can no longer hold anything they show.
+    static func isExpired(recordKey: String, now: Date) -> Bool {
+        let parts = recordKey.split(separator: "|")
+        guard parts.count >= 4, let day = Int64(parts[parts.count - 2]) else { return false }
+        return TimeInterval(day) < now.timeIntervalSince1970 - 3 * 86_400
+    }
 }
 
 struct SyncedCommercialProfile: Codable, Equatable, Sendable {
@@ -653,6 +711,33 @@ actor CloudSyncBridge {
     private var pendingGuides: [
         String: (events: [TVHeadendEPGEvent], observedAt: Date)
     ] = [:]
+
+    /// What a stored slice record contains, so that an unchanged slice is
+    /// recognised without decoding its payload on every guide refresh.
+    private struct StoredSliceContent {
+        let modifiedAt: Date
+        let payloadSize: Int
+        let eventsHash: Int
+    }
+
+    private var storedSliceContents: [String: StoredSliceContent] = [:]
+
+    private func eventsHash(ofStored record: CloudSyncEnvelope) -> Int? {
+        if let known = storedSliceContents[record.key],
+           known.modifiedAt == record.modifiedAt,
+           known.payloadSize == record.payload.count {
+            return known.eventsHash
+        }
+        guard let slice = try? JSONDecoder().decode(SyncedGuideSlice.self, from: record.payload)
+        else { return nil }
+        let content = StoredSliceContent(
+            modifiedAt: record.modifiedAt,
+            payloadSize: record.payload.count,
+            eventsHash: slice.events.hashValue
+        )
+        storedSliceContents[record.key] = content
+        return content.eventsHash
+    }
 
     func connect(_ engineStore: CloudSyncEngineStore) async {
         self.engineStore = engineStore
@@ -683,6 +768,11 @@ actor CloudSyncBridge {
             )
             return "\(event.channelUUID ?? "unknown")|\(Int64(day.timeIntervalSince1970))"
         }
+        let stored = Dictionary(
+            await engineStore.records(kind: .guideSlice).map { ($0.key, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var changed: [CloudSyncEnvelope] = []
         for group in groups.values {
             guard let first = group.first,
                   let channelID = first.channelUUID
@@ -704,14 +794,34 @@ actor CloudSyncBridge {
                     observedAt: observedAt,
                     events: events
                 )
+                // Every refresh observes the guide anew. Only the programmes
+                // decide whether a slice has to be written and uploaded again.
+                let newEventsHash = events.hashValue
+                if let record = stored[slice.key],
+                   record.deletedAt == nil,
+                   eventsHash(ofStored: record) == newEventsHash {
+                    continue
+                }
                 guard let data = try? JSONEncoder().encode(slice) else { continue }
-                await engineStore.upsert(CloudSyncEnvelope(
+                storedSliceContents[slice.key] = StoredSliceContent(
+                    modifiedAt: observedAt,
+                    payloadSize: data.count,
+                    eventsHash: newEventsHash
+                )
+                changed.append(CloudSyncEnvelope(
                     kind: .guideSlice,
                     key: slice.key,
                     payload: data,
                     modifiedAt: observedAt
                 ))
             }
+        }
+        await engineStore.upsert(changed)
+        await engineStore.removeRecords(kind: .guideSlice) {
+            SyncedGuideSlice.isExpired(recordKey: $0.key, now: observedAt)
+        }
+        storedSliceContents = storedSliceContents.filter {
+            !SyncedGuideSlice.isExpired(recordKey: $0.key, now: observedAt)
         }
     }
 

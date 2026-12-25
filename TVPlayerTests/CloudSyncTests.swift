@@ -110,6 +110,118 @@ final class CloudSyncTests: XCTestCase {
         XCTAssertEqual(events.compactMap { $0["eventId"] as? Int }, [1])
     }
 
+    /// Publishing the guide to CloudKit took minutes on an Apple TV. The guide
+    /// stayed on its loading view for as long, because merging waited for it.
+    func testGuideMergeDoesNotWaitForCloudPublishing() async {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (publishing, finishPublishing) = AsyncStream<Void>.makeStream()
+        let store = EPGHistoryStore(
+            fileURL: directory.appending(path: "history.json"),
+            publishGuide: { _, _, _ in
+                for await _ in publishing {}
+            }
+        )
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let current = event(
+            id: 1,
+            start: Int64(now.timeIntervalSince1970) - 600,
+            stop: Int64(now.timeIntervalSince1970) + 600
+        )
+
+        let merged = expectation(description: "The merged guide is returned")
+        let merge = Task {
+            let events = await store.merging(
+                freshEvents: [current],
+                serverIdentifier: "server",
+                now: now
+            )
+            XCTAssertEqual(events.compactMap(\.eventID), [1])
+            merged.fulfill()
+        }
+
+        await fulfillment(of: [merged], timeout: 2)
+        finishPublishing.finish()
+        await merge.value
+    }
+
+    func testRepublishingAnUnchangedGuideLeavesItsSlicesUntouched() async throws {
+        let (bridge, store, directory) = await connectedBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstLoad = Date(timeIntervalSince1970: 2_000_000)
+        let events = [event(id: 1, start: 2_000_000, stop: 2_003_600)]
+
+        await bridge.publishGuide(events: events, serverIdentifier: "server", observedAt: firstLoad)
+        await bridge.publishGuide(
+            events: events,
+            serverIdentifier: "server",
+            observedAt: firstLoad.addingTimeInterval(120)
+        )
+
+        let records = await store.records(kind: .guideSlice)
+        XCTAssertEqual(records.map(\.modifiedAt), [firstLoad])
+    }
+
+    func testRepublishingAChangedGuideReplacesItsSlice() async throws {
+        let (bridge, store, directory) = await connectedBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstLoad = Date(timeIntervalSince1970: 2_000_000)
+        let secondLoad = firstLoad.addingTimeInterval(120)
+
+        await bridge.publishGuide(
+            events: [event(id: 1, start: 2_000_000, stop: 2_003_600)],
+            serverIdentifier: "server",
+            observedAt: firstLoad
+        )
+        await bridge.publishGuide(
+            events: [event(id: 1, start: 2_000_000, stop: 2_007_200)],
+            serverIdentifier: "server",
+            observedAt: secondLoad
+        )
+
+        let records = await store.records(kind: .guideSlice)
+        let record = try XCTUnwrap(records.first)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(record.modifiedAt, secondLoad)
+        let slice = try JSONDecoder().decode(SyncedGuideSlice.self, from: record.payload)
+        XCTAssertEqual(slice.events.map(\.stop), [2_007_200])
+    }
+
+    func testPublishingTheGuideDropsSlicesThatHaveExpired() async throws {
+        let (bridge, store, directory) = await connectedBridge()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let lastWeek = now.addingTimeInterval(-7 * 86_400)
+        let oldStart = Int64(lastWeek.timeIntervalSince1970)
+        let currentStart = Int64(now.timeIntervalSince1970)
+
+        await bridge.publishGuide(
+            events: [event(id: 1, start: oldStart, stop: oldStart + 3_600)],
+            serverIdentifier: "server",
+            observedAt: lastWeek
+        )
+        await bridge.publishGuide(
+            events: [event(id: 2, start: currentStart, stop: currentStart + 3_600)],
+            serverIdentifier: "server",
+            observedAt: now
+        )
+
+        let slices = try await store.records(kind: .guideSlice).map {
+            try JSONDecoder().decode(SyncedGuideSlice.self, from: $0.payload)
+        }
+        XCTAssertEqual(slices.flatMap(\.events).compactMap(\.eventID), [2])
+    }
+
+    private func connectedBridge() async -> (CloudSyncBridge, CloudSyncEngineStore, URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let store = CloudSyncEngineStore(directoryURL: directory)
+        let bridge = CloudSyncBridge()
+        await bridge.connect(store)
+        return (bridge, store, directory)
+    }
+
     func testCommercialProfilesMergeEvidenceFromBothDevices() {
         let bounds = CommercialLogoBounds(x: 0, y: 0, width: 2, height: 2)
         let local = CommercialLogoCandidateModel(
